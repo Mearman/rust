@@ -4,12 +4,20 @@ use std::num::NonZero;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(target_family = "wasm")]
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::{assert_matches, fs, io, str, thread};
+#[cfg(not(target_family = "wasm"))]
+use std::thread;
+use std::{assert_matches, fs, io, str};
 
 use rustc_abi::Size;
-use rustc_data_structures::jobserver::{self, Acquired};
-use rustc_data_structures::profiling::{SelfProfilerRef, VerboseTimingGuard};
+#[cfg(not(target_family = "wasm"))]
+use rustc_data_structures::jobserver;
+use rustc_data_structures::jobserver::Acquired;
+use rustc_data_structures::profiling::SelfProfilerRef;
+#[cfg(not(target_family = "wasm"))]
+use rustc_data_structures::profiling::VerboseTimingGuard;
 use rustc_errors::emitter::Emitter;
 use rustc_errors::{
     Diag, DiagCtxt, DiagCtxtHandle, DiagInner, FatalError, FatalErrorMarker, Level,
@@ -22,9 +30,10 @@ use rustc_metadata::fs::copy_to_stdout;
 use rustc_middle::dep_graph::{BorrowedIncrCompSession, IncrCompSession};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
+#[cfg(not(target_family = "wasm"))]
+use rustc_session::config::JobsMode;
 use rustc_session::config::{
-    self, JobsMode, Lto, OptimizationObjective, OutFileName, OutputFilenames, Passes,
-    SwitchWithOptPath,
+    self, Lto, OptimizationObjective, OutFileName, OutputFilenames, Passes, SwitchWithOptPath,
 };
 use rustc_session::output::OutputType;
 use rustc_span::source_map::SourceMap;
@@ -419,6 +428,50 @@ fn need_pre_lto_bitcode_for_incr_comp(sess: &Session) -> bool {
     }
 }
 
+fn build_codegen_context(
+    tcx: TyCtxt<'_>,
+    regular_config: Arc<ModuleConfig>,
+    parallel: Option<NonZero<usize>>,
+) -> CodegenContext {
+    let sess = tcx.sess;
+    let remark_dir = if let Some(ref dir) = sess.opts.unstable_opts.remark_dir {
+        let result = fs::create_dir_all(dir).and_then(|_| dir.canonicalize());
+        match result {
+            Ok(dir) => Some(dir),
+            Err(error) => sess.dcx().emit_fatal(ErrorCreatingRemarkDir { error }),
+        }
+    } else {
+        None
+    };
+
+    CodegenContext {
+        crate_types: tcx.crate_types().to_vec(),
+        lto: sess.lto(),
+        use_linker_plugin_lto: sess.opts.cg.linker_plugin_lto.enabled(),
+        dylib_lto: sess.opts.unstable_opts.dylib_lto,
+        prefer_dynamic: sess.opts.cg.prefer_dynamic,
+        fewer_names: sess.fewer_names(),
+        save_temps: sess.opts.cg.save_temps,
+        time_trace: sess.opts.unstable_opts.llvm_time_trace,
+        remark: sess.opts.cg.remark.clone(),
+        remark_dir,
+        output_filenames: Arc::clone(tcx.output_filenames(())),
+        module_config: regular_config,
+        msvc_imps_needed: msvc_imps_needed(tcx),
+        is_pe_coff: tcx.sess.target.is_like_windows,
+        target_can_use_split_dwarf: tcx.sess.target_can_use_split_dwarf(),
+        target_arch: tcx.sess.target.arch.to_string(),
+        target_is_like_darwin: tcx.sess.target.is_like_darwin,
+        target_is_like_aix: tcx.sess.target.is_like_aix,
+        target_is_like_gpu: tcx.sess.target.is_like_gpu,
+        rust_eh_personality_symbol: rustc_symbol_mangling::eh_personality_symbol(tcx),
+        split_debuginfo: tcx.sess.split_debuginfo(),
+        split_dwarf_kind: tcx.sess.opts.unstable_opts.split_dwarf_kind,
+        parallel,
+        pointer_size: tcx.data_layout.pointer_size(),
+    }
+}
+
 pub(crate) fn start_async_codegen<B: WriteBackendMethods>(
     backend: B,
     tcx: TyCtxt<'_>,
@@ -426,34 +479,77 @@ pub(crate) fn start_async_codegen<B: WriteBackendMethods>(
     allocator_config: Arc<ModuleConfig>,
     allocator_module: Option<ModuleCodegen<B::Module>>,
 ) -> OngoingCodegen<B> {
-    let (coordinator_send, coordinator_receive) = channel();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let (coordinator_send, coordinator_receive) = channel();
 
-    let (shared_emitter, shared_emitter_main) = SharedEmitter::new();
-    let (codegen_worker_send, codegen_worker_receive) = channel();
+        let (shared_emitter, shared_emitter_main) = SharedEmitter::new();
+        let (codegen_worker_send, codegen_worker_receive) = channel();
 
-    let coordinator_thread = start_executing_work(
-        backend.clone(),
-        tcx,
-        shared_emitter,
-        codegen_worker_send,
-        coordinator_receive,
-        regular_config,
-        allocator_config,
-        allocator_module,
-        coordinator_send.clone(),
-    );
+        let coordinator_thread = start_executing_work(
+            backend.clone(),
+            tcx,
+            shared_emitter,
+            codegen_worker_send,
+            coordinator_receive,
+            regular_config,
+            allocator_config,
+            allocator_module,
+            coordinator_send.clone(),
+        );
 
-    OngoingCodegen {
-        backend,
+        OngoingCodegen {
+            backend,
 
-        codegen_worker_receive,
-        shared_emitter_main,
-        coordinator: Coordinator {
-            sender: coordinator_send,
-            future: Some(coordinator_thread),
-            phantom: PhantomData,
-        },
-        output_filenames: Arc::clone(tcx.output_filenames(())),
+            codegen_worker_receive,
+            shared_emitter_main,
+            coordinator: Coordinator {
+                sender: coordinator_send,
+                future: Some(coordinator_thread),
+                phantom: PhantomData,
+            },
+            output_filenames: Arc::clone(tcx.output_filenames(())),
+        }
+    }
+
+    // Hosts without thread support (such as wasm) run backend optimization
+    // and emission synchronously on the calling thread instead of spawning a
+    // coordinator thread.
+    #[cfg(target_family = "wasm")]
+    {
+        let sess = tcx.sess;
+        let prof = sess.prof.clone();
+        let incr_comp_session =
+            tcx.incr_comp_session.map(|incr_comp_session| incr_comp_session.borrow());
+        let (shared_emitter, shared_emitter_main) = SharedEmitter::new();
+        let cgcx = build_codegen_context(tcx, regular_config, None);
+        let mut allocator_module = allocator_module;
+
+        if let Some(allocator_module) = &mut allocator_module {
+            B::optimize(&cgcx, &prof, &shared_emitter, allocator_module, &allocator_config);
+        }
+
+        OngoingCodegen {
+            backend,
+            shared_emitter_main,
+            coordinator: Coordinator {
+                sync: Mutex::new(SyncCoordinator {
+                    cgcx,
+                    prof,
+                    incr_comp_session,
+                    shared_emitter,
+                    allocator_config,
+                    allocator_module,
+                    compiled_modules: vec![],
+                    needs_fat_lto: Vec::new(),
+                    needs_thin_lto: Vec::new(),
+                    lto_import_only_modules: Vec::new(),
+                    aborted: false,
+                }),
+                phantom: PhantomData,
+            },
+            output_filenames: Arc::clone(tcx.output_filenames(())),
+        }
     }
 }
 
@@ -729,6 +825,7 @@ fn desc(_short: &str, long: &str, name: &str) -> String {
     format!("{long} {name}")
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl<B: WriteBackendMethods> WorkItem<B> {
     /// Generate a short description of this work item suitable for use as a thread name.
     fn short_description(&self) -> String {
@@ -1008,6 +1105,7 @@ fn do_thin_lto<B: WriteBackendMethods>(
     // Note that using `jobserver::Proxy` is not necessary here, the code below always acquires
     // tokens before releasing them, so we can never accidentally release the last token
     // permanently held by rustc process.
+    #[cfg(not(target_family = "wasm"))]
     let jobserver_helper = cgcx.parallel.map(|_| {
         let coordinator_send2 = coordinator_send.clone();
         jobserver::client()
@@ -1038,11 +1136,14 @@ fn do_thin_lto<B: WriteBackendMethods>(
         let insertion_index =
             work_items.binary_search_by_key(&cost, |&(_, cost)| cost).unwrap_or_else(|e| e);
         work_items.insert(insertion_index, (work, cost));
+        #[cfg(not(target_family = "wasm"))]
         if let Some(helper) = &jobserver_helper
             && i < cgcx.parallel.unwrap().get()
         {
             helper.request_token();
         }
+        #[cfg(target_family = "wasm")]
+        let _ = i;
     }
 
     let mut codegen_aborted = None;
@@ -1148,6 +1249,7 @@ fn do_thin_lto<B: WriteBackendMethods>(
 }
 
 /// Messages sent to the coordinator.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) enum Message<B: WriteBackendMethods> {
     /// A jobserver token has become available. Sent from the jobserver helper
     /// thread.
@@ -1190,6 +1292,7 @@ pub(crate) enum ThinLtoMessage {
 /// process another codegen unit.
 pub struct CguMessage;
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum MainThreadState {
     /// Doing nothing.
@@ -1202,6 +1305,7 @@ enum MainThreadState {
     Lending,
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn start_executing_work<B: WriteBackendMethods>(
     backend: B,
     tcx: TyCtxt<'_>,
@@ -1239,44 +1343,9 @@ fn start_executing_work<B: WriteBackendMethods>(
             .expect("failed to spawn helper thread")
     });
 
-    let remark_dir = if let Some(ref dir) = sess.opts.unstable_opts.remark_dir {
-        let result = fs::create_dir_all(dir).and_then(|_| dir.canonicalize());
-        match result {
-            Ok(dir) => Some(dir),
-            Err(error) => sess.dcx().emit_fatal(ErrorCreatingRemarkDir { error }),
-        }
-    } else {
-        None
-    };
-
     let stack_size = sess.opts.recommended_stack_size;
 
-    let cgcx = CodegenContext {
-        crate_types: tcx.crate_types().to_vec(),
-        lto: sess.lto(),
-        use_linker_plugin_lto: sess.opts.cg.linker_plugin_lto.enabled(),
-        dylib_lto: sess.opts.unstable_opts.dylib_lto,
-        prefer_dynamic: sess.opts.cg.prefer_dynamic,
-        fewer_names: sess.fewer_names(),
-        save_temps: sess.opts.cg.save_temps,
-        time_trace: sess.opts.unstable_opts.llvm_time_trace,
-        remark: sess.opts.cg.remark.clone(),
-        remark_dir,
-        output_filenames: Arc::clone(tcx.output_filenames(())),
-        module_config: regular_config,
-        msvc_imps_needed: msvc_imps_needed(tcx),
-        is_pe_coff: tcx.sess.target.is_like_windows,
-        target_can_use_split_dwarf: tcx.sess.target_can_use_split_dwarf(),
-        target_arch: tcx.sess.target.arch.to_string(),
-        target_is_like_darwin: tcx.sess.target.is_like_darwin,
-        target_is_like_aix: tcx.sess.target.is_like_aix,
-        target_is_like_gpu: tcx.sess.target.is_like_gpu,
-        rust_eh_personality_symbol: rustc_symbol_mangling::eh_personality_symbol(tcx),
-        split_debuginfo: tcx.sess.split_debuginfo(),
-        split_dwarf_kind: tcx.sess.opts.unstable_opts.split_dwarf_kind,
-        parallel,
-        pointer_size: tcx.data_layout.pointer_size(),
-    };
+    let cgcx = build_codegen_context(tcx, regular_config, parallel);
 
     // This is the "main loop" of parallel work happening for parallel codegen.
     // It's here that we manage parallelism, schedule work, and work with
@@ -1842,6 +1911,7 @@ fn start_executing_work<B: WriteBackendMethods>(
 #[must_use]
 pub(crate) struct WorkerFatalError;
 
+#[cfg(not(target_family = "wasm"))]
 fn spawn_work<'a, B: WriteBackendMethods>(
     cgcx: &CodegenContext,
     prof: &'a SelfProfilerRef,
@@ -1945,11 +2015,17 @@ fn spawn_thin_lto_work<B: WriteBackendMethods>(
         };
         drop(coordinator_send.send(msg));
     };
+    #[cfg(not(target_family = "wasm"))]
     std::thread::Builder::new()
         .name(name)
         .stack_size(stack_size)
         .spawn(f)
         .expect("failed to spawn work thread");
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (name, stack_size);
+        f();
+    }
 }
 
 enum SharedEmitterMessage {
@@ -2064,19 +2140,174 @@ impl SharedEmitterMain {
     }
 }
 
+#[cfg(target_family = "wasm")]
+struct SyncCoordinator<B: WriteBackendMethods> {
+    cgcx: CodegenContext,
+    prof: SelfProfilerRef,
+    incr_comp_session: Option<BorrowedIncrCompSession>,
+    shared_emitter: SharedEmitter,
+    allocator_config: Arc<ModuleConfig>,
+    allocator_module: Option<ModuleCodegen<B::Module>>,
+    compiled_modules: Vec<CompiledModule>,
+    needs_fat_lto: Vec<FatLtoInput<B>>,
+    needs_thin_lto: Vec<ThinLtoInput<B>>,
+    lto_import_only_modules: Vec<(PathBuf, String)>,
+    aborted: bool,
+}
+
+#[cfg(target_family = "wasm")]
+impl<B: WriteBackendMethods> SyncCoordinator<B> {
+    fn run_work_item(&mut self, work: WorkItem<B>) {
+        if self.aborted {
+            return;
+        }
+
+        let old_incr_comp_session_dir = self
+            .incr_comp_session
+            .as_ref()
+            .and_then(|incr_comp_session| incr_comp_session.old_session_directory.clone());
+        let _profiler = if self.cgcx.time_trace { B::thread_profiler() } else { Box::new(()) };
+
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| match work {
+            WorkItem::Optimize(m) => {
+                execute_optimize_work_item(&self.cgcx, &self.prof, self.shared_emitter.clone(), m)
+            }
+            WorkItem::CopyPostLtoArtifacts(m) => {
+                WorkItemResult::Finished(execute_copy_from_cache_work_item(
+                    &self.cgcx,
+                    &self.prof,
+                    old_incr_comp_session_dir.as_deref().unwrap(),
+                    self.shared_emitter.clone(),
+                    m,
+                ))
+            }
+        }));
+
+        match result {
+            Ok(WorkItemResult::Finished(compiled_module)) => {
+                self.compiled_modules.push(compiled_module);
+            }
+            Ok(WorkItemResult::NeedsFatLto(fat_lto_input)) => {
+                assert!(self.needs_thin_lto.is_empty());
+                self.needs_fat_lto.push(fat_lto_input);
+            }
+            Ok(WorkItemResult::NeedsThinLto(name, path, thin_buffer)) => {
+                assert!(self.needs_fat_lto.is_empty());
+                self.needs_thin_lto.push(ThinLtoInput::Red {
+                    name,
+                    path,
+                    buffer: SerializedModule::Local(thin_buffer),
+                });
+            }
+            Err(err) if err.is::<FatalErrorMarker>() => {
+                self.aborted = true;
+            }
+            Err(_) => {
+                bug!("worker thread panicked");
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<MaybeLtoModules<B>, ()> {
+        if self.aborted {
+            return Err(());
+        }
+
+        if !self.needs_fat_lto.is_empty() {
+            assert!(self.compiled_modules.is_empty());
+            assert!(self.needs_thin_lto.is_empty());
+
+            if let Some(allocator_module) = self.allocator_module.take() {
+                self.needs_fat_lto.push(FatLtoInput::InMemory(allocator_module));
+            }
+
+            for (bitcode_path, name) in self.lto_import_only_modules {
+                self.needs_fat_lto.push(FatLtoInput::Serialized { name, bitcode_path });
+            }
+
+            return Ok(MaybeLtoModules::Lto(LtoModules::FatLto {
+                cgcx: self.cgcx,
+                needs_fat_lto: self.needs_fat_lto,
+            }));
+        } else if !self.needs_thin_lto.is_empty() || !self.lto_import_only_modules.is_empty() {
+            assert!(self.compiled_modules.is_empty());
+            assert!(self.needs_fat_lto.is_empty());
+
+            for (bitcode_path, name) in self.lto_import_only_modules {
+                self.needs_thin_lto.push(ThinLtoInput::Green { name, bitcode_path });
+            }
+
+            let allocator_module = if let Some(allocator_module) = self.allocator_module {
+                if self.cgcx.lto == Lto::ThinLocal {
+                    Some(B::codegen(
+                        &self.cgcx,
+                        &self.prof,
+                        &self.shared_emitter,
+                        allocator_module,
+                        &self.allocator_config,
+                    ))
+                } else {
+                    let thin_buffer = B::serialize_module(allocator_module.module_llvm, true);
+                    self.needs_thin_lto.push(ThinLtoInput::Red {
+                        name: allocator_module.name,
+                        path: None,
+                        buffer: SerializedModule::Local(thin_buffer),
+                    });
+
+                    None
+                }
+            } else {
+                None
+            };
+
+            return Ok(MaybeLtoModules::Lto(LtoModules::ThinLto {
+                cgcx: self.cgcx,
+                needs_thin_lto: self.needs_thin_lto,
+                allocator_module,
+            }));
+        }
+
+        Ok(MaybeLtoModules::NoLto(CompiledModules {
+            modules: self.compiled_modules,
+            allocator_module: self.allocator_module.map(|allocator_module| {
+                B::codegen(
+                    &self.cgcx,
+                    &self.prof,
+                    &self.shared_emitter,
+                    allocator_module,
+                    &self.allocator_config,
+                )
+            }),
+        }))
+    }
+}
+
 pub struct Coordinator<B: WriteBackendMethods> {
+    #[cfg(not(target_family = "wasm"))]
     sender: Sender<Message<B>>,
+    #[cfg(not(target_family = "wasm"))]
     future: Option<thread::JoinHandle<Result<MaybeLtoModules<B>, ()>>>,
+    #[cfg(target_family = "wasm")]
+    sync: Mutex<SyncCoordinator<B>>,
     // Only used for the Message type.
     phantom: PhantomData<B>,
 }
 
 impl<B: WriteBackendMethods> Coordinator<B> {
     fn join(mut self) -> std::thread::Result<Result<MaybeLtoModules<B>, ()>> {
-        self.future.take().unwrap().join()
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.future.take().unwrap().join()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = &mut self;
+            Ok(self.sync.into_inner().unwrap().finish())
+        }
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl<B: WriteBackendMethods> Drop for Coordinator<B> {
     fn drop(&mut self) {
         if let Some(future) = self.future.take() {
@@ -2095,6 +2326,7 @@ pub struct OngoingCodegen<B: WriteBackendMethods> {
     // drop and prematurely close channels used by coordinator thread. See `Coordinator`'s
     // `Drop` implementation for more info.
     pub(crate) coordinator: Coordinator<B>,
+    #[cfg(not(target_family = "wasm"))]
     codegen_worker_receive: Receiver<CguMessage>,
     shared_emitter_main: SharedEmitterMain,
 }
@@ -2105,18 +2337,41 @@ impl<B: WriteBackendMethods> OngoingCodegen<B> {
         sess: &Session,
         incr_comp_session: Option<&mut IncrCompSession>,
     ) -> Box<dyn Any> {
-        self.shared_emitter_main.check(sess, true);
+        #[cfg(not(target_family = "wasm"))]
+        let maybe_lto_modules = {
+            self.shared_emitter_main.check(sess, true);
 
-        let maybe_lto_modules = sess.time("join_worker_thread", || match self.coordinator.join() {
-            Ok(Ok(maybe_lto_modules)) => maybe_lto_modules,
-            Ok(Err(())) => {
-                sess.dcx().abort_if_errors();
-                panic!("expected abort due to worker thread errors")
+            sess.time("join_worker_thread", || match self.coordinator.join() {
+                Ok(Ok(maybe_lto_modules)) => maybe_lto_modules,
+                Ok(Err(())) => {
+                    sess.dcx().abort_if_errors();
+                    panic!("expected abort due to worker thread errors")
+                }
+                Err(_) => {
+                    bug!("panic during codegen/LLVM phase");
+                }
+            })
+        };
+
+        // On wasm there is no coordinator thread running concurrently; finish
+        // synchronous codegen and drop SyncCoordinator (closing the SharedEmitter
+        // channel) before draining diagnostics with `check(sess, true)`.
+        #[cfg(target_family = "wasm")]
+        let maybe_lto_modules = {
+            let res = sess.time("join_worker_thread", || self.coordinator.join());
+            self.shared_emitter_main.check(sess, true);
+
+            match res {
+                Ok(Ok(maybe_lto_modules)) => maybe_lto_modules,
+                Ok(Err(())) => {
+                    sess.dcx().abort_if_errors();
+                    panic!("expected abort due to worker thread errors")
+                }
+                Err(_) => {
+                    bug!("panic during codegen/LLVM phase");
+                }
             }
-            Err(_) => {
-                bug!("panic during codegen/LLVM phase");
-            }
-        });
+        };
 
         sess.dcx().abort_if_errors();
 
@@ -2181,6 +2436,7 @@ impl<B: WriteBackendMethods> OngoingCodegen<B> {
     pub(crate) fn codegen_finished(&self, tcx: TyCtxt<'_>) {
         self.wait_for_signal_to_codegen_item();
         self.check_for_errors(tcx.sess);
+        #[cfg(not(target_family = "wasm"))]
         drop(self.coordinator.sender.send(Message::CodegenComplete::<B>));
     }
 
@@ -2189,6 +2445,7 @@ impl<B: WriteBackendMethods> OngoingCodegen<B> {
     }
 
     pub(crate) fn wait_for_signal_to_codegen_item(&self) {
+        #[cfg(not(target_family = "wasm"))]
         match self.codegen_worker_receive.recv() {
             Ok(CguMessage) => {
                 // Ok to proceed.
@@ -2288,7 +2545,13 @@ pub(crate) fn submit_codegened_module_to_llvm<B: WriteBackendMethods>(
     cost: u64,
 ) {
     let llvm_work_item = WorkItem::Optimize(module);
+    #[cfg(not(target_family = "wasm"))]
     drop(coordinator.sender.send(Message::CodegenDone::<B> { llvm_work_item, cost }));
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = cost;
+        coordinator.sync.lock().unwrap().run_work_item(llvm_work_item);
+    }
 }
 
 pub(crate) fn submit_post_lto_module_to_llvm<B: WriteBackendMethods>(
@@ -2296,7 +2559,10 @@ pub(crate) fn submit_post_lto_module_to_llvm<B: WriteBackendMethods>(
     module: CachedModuleCodegen,
 ) {
     let llvm_work_item = WorkItem::CopyPostLtoArtifacts(module);
+    #[cfg(not(target_family = "wasm"))]
     drop(coordinator.sender.send(Message::CodegenDone::<B> { llvm_work_item, cost: 0 }));
+    #[cfg(target_family = "wasm")]
+    coordinator.sync.lock().unwrap().run_work_item(llvm_work_item);
 }
 
 pub(crate) fn submit_pre_lto_module_to_llvm<B: WriteBackendMethods>(
@@ -2323,11 +2589,14 @@ pub(crate) fn submit_pre_lto_module_to_llvm<B: WriteBackendMethods>(
     }
 
     // Schedule the module to be loaded
+    #[cfg(not(target_family = "wasm"))]
     drop(
         coordinator
             .sender
             .send(Message::AddImportOnlyModule::<B> { bitcode_path, name: module.name }),
     );
+    #[cfg(target_family = "wasm")]
+    coordinator.sync.lock().unwrap().lto_import_only_modules.push((bitcode_path, module.name));
 }
 
 fn pre_lto_bitcode_filename(module_name: &str) -> String {

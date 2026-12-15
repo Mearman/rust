@@ -110,39 +110,47 @@ impl Proxy {
             helper: Default::default(),
         });
 
-        // The helper thread is dropped explicitly (see `drop_helper_thread` below).
-        // If we make this a weak reference then we still can encounter a situation
-        // when token is not returned, as the last strong reference may be held by this
-        // thread meaning it may not be dropped before rustc exits (see #165854).
-        let proxy_ = Arc::clone(&proxy);
-        let helper = proxy
-            .client
-            .clone()
-            .into_helper_thread(move |token| {
-                // Reminder: this callback runs when the helper acquires a token.
-                if let Ok(token) = token {
-                    let mut data = proxy_.data.lock();
-                    if data.pending > 0 {
-                        // The token is still needed, give it to one of the waiting threads.
-                        token.drop_without_releasing();
-                        assert!(data.used > 0);
-                        data.used += 1;
-                        data.pending -= 1;
-                        proxy_.wake_pending.notify_one();
-                    } else {
-                        // The token is no longer needed, release it by dropping.
-                        drop(data);
-                        drop(token);
+        // The jobserver helper thread is not spawned on hosts without thread
+        // support (such as wasi). The proxy is still initialised, just without
+        // the background helper. On unix and windows this spawns exactly as
+        // before.
+        #[cfg(not(target_os = "wasi"))]
+        {
+            // The helper thread is dropped explicitly (see `drop_helper_thread` below).
+            // If we make this a weak reference then we still can encounter a situation
+            // when token is not returned, as the last strong reference may be held by this
+            // thread meaning it may not be dropped before rustc exits (see #165854).
+            let proxy_ = Arc::clone(&proxy);
+            let helper = proxy
+                .client
+                .clone()
+                .into_helper_thread(move |token| {
+                    // Reminder: this callback runs when the helper acquires a token.
+                    if let Ok(token) = token {
+                        let mut data = proxy_.data.lock();
+                        if data.pending > 0 {
+                            // The token is still needed, give it to one of the waiting threads.
+                            token.drop_without_releasing();
+                            assert!(data.used > 0);
+                            data.used += 1;
+                            data.pending -= 1;
+                            proxy_.wake_pending.notify_one();
+                        } else {
+                            // The token is no longer needed, release it by dropping.
+                            drop(data);
+                            drop(token);
+                        }
                     }
-                }
-            })
-            .expect("failed to spawn helper thread");
-        *proxy.helper.lock() = Some(helper);
+                })
+                .expect("failed to spawn helper thread");
+            *proxy.helper.lock() = Some(helper);
+        }
         proxy
     }
 
     /// Acquires a token, possibly using some buffered tokens as an optimization.
     /// May block and wait until the token is available.
+    #[cfg(not(target_os = "wasi"))]
     pub fn acquire_thread(&self) {
         let mut data = self.data.lock();
 
@@ -158,6 +166,17 @@ impl Proxy {
             data.pending += 1;
             self.wake_pending.wait(&mut data);
         }
+    }
+
+    /// On hosts without thread support (such as wasi) the jobserver helper thread is never
+    /// spawned in `Proxy::new`, so there is no helper to request a token from. Such hosts run
+    /// compilation synchronously and must never acquire a parallel-compilation token; reaching
+    /// this is a bug, so fail with a meaningful message rather than the opaque `None` unwrap
+    /// that an unguarded `helper.lock().as_ref().unwrap()` would produce. On unix and windows the
+    /// helper is always present and the cfg above applies instead, resolving exactly as before.
+    #[cfg(target_os = "wasi")]
+    pub fn acquire_thread(&self) {
+        panic!("parallel compilation is not supported on this host: no jobserver helper thread");
     }
 
     /// Releases a token, possibly immediately giving it to some other thread as an optimization.
