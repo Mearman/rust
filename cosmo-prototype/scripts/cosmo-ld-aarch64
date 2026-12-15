@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export COSMO_ARCH=aarch64
+exec python3 "$DIR/cosmo-ld.py" "$@"
