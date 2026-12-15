@@ -110,34 +110,46 @@ impl Proxy {
             helper: Default::default(),
         });
 
-        // The helper thread is dropped explicitly (see `drop_helper_thread` below).
-        // If we make this a weak reference then we still can encounter a situation
-        // when token is not returned, as the last strong reference may be held by this
-        // thread meaning it may not be dropped before rustc exits (see #165854).
-        let proxy_ = Arc::clone(&proxy);
-        let helper = proxy
-            .client
-            .clone()
-            .into_helper_thread(move |token| {
-                // Reminder: this callback runs when the helper acquires a token.
-                if let Ok(token) = token {
-                    let mut data = proxy_.data.lock();
-                    if data.pending > 0 {
-                        // The token is still needed, give it to one of the waiting threads.
-                        token.drop_without_releasing();
-                        assert!(data.used > 0);
-                        data.used += 1;
-                        data.pending -= 1;
-                        proxy_.wake_pending.notify_one();
-                    } else {
-                        // The token is no longer needed, release it by dropping.
-                        drop(data);
-                        drop(token);
+        // Hosts that cannot spawn threads (e.g. `wasm32-wasip1` without the
+        // threads proposal) run compilation synchronously on the calling
+        // thread, so there is no worker thread to hand tokens to. Creating the
+        // jobserver helper thread there would panic, so we skip it: the proxy
+        // simply holds on to its single implicit token and `helper` stays
+        // empty. `acquire_thread`/`release_thread` are only driven by the
+        // parallel thread pool, which is never started on such hosts, so the
+        // empty `helper` is never observed. On every threaded platform this is
+        // a no-op and the helper thread is created exactly as before.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            // The helper thread is dropped explicitly (see `drop_helper_thread` below).
+            // If we make this a weak reference then we still can encounter a situation
+            // when token is not returned, as the last strong reference may be held by this
+            // thread meaning it may not be dropped before rustc exits (see #165854).
+            let proxy_ = Arc::clone(&proxy);
+            let helper = proxy
+                .client
+                .clone()
+                .into_helper_thread(move |token| {
+                    // Reminder: this callback runs when the helper acquires a token.
+                    if let Ok(token) = token {
+                        let mut data = proxy_.data.lock();
+                        if data.pending > 0 {
+                            // The token is still needed, give it to one of the waiting threads.
+                            token.drop_without_releasing();
+                            assert!(data.used > 0);
+                            data.used += 1;
+                            data.pending -= 1;
+                            proxy_.wake_pending.notify_one();
+                        } else {
+                            // The token is no longer needed, release it by dropping.
+                            drop(data);
+                            drop(token);
+                        }
                     }
-                }
-            })
-            .expect("failed to spawn helper thread");
-        *proxy.helper.lock() = Some(helper);
+                })
+                .expect("failed to spawn helper thread");
+            *proxy.helper.lock() = Some(helper);
+        }
         proxy
     }
 
