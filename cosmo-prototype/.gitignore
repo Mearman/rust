@@ -1,0 +1,7 @@
+target/
+out/
+shim/*.o
+Cargo.lock
+*.com
+*.com.dbg
+*.elf
