@@ -76,6 +76,7 @@ pub(crate) fn target_reserves_x18(target: &Target, target_features: &FxIndexSet<
     // https://github.com/llvm/llvm-project/blob/llvmorg-19.1.0/llvm/lib/TargetParser/AArch64TargetParser.cpp#L102-L105
     // Note that +reserve-x18 is currently not set for the above targets.
     target.os == Os::Android
+        || target.os == Os::Cosmo
         || target.os == Os::Fuchsia
         || target.env == Env::Ohos
         || target.is_like_darwin
@@ -111,6 +112,16 @@ fn restricted_for_arm64ec(
     }
 }
 
+fn reserved_x28(
+    _arch: InlineAsmArch,
+    _reloc_model: RelocModel,
+    _target_features: &FxIndexSet<Symbol>,
+    target: &Target,
+    _is_clobber: bool,
+) -> Result<(), &'static str> {
+    if target.os == Os::Cosmo { Err("x28 is a reserved register on this target") } else { Ok(()) }
+}
+
 def_regs! {
     AArch64 AArch64InlineAsmReg AArch64InlineAsmRegClass {
         x0: reg = ["x0", "w0"],
@@ -140,7 +151,7 @@ def_regs! {
         x25: reg = ["x25", "w25"],
         x26: reg = ["x26", "w26"],
         x27: reg = ["x27", "w27"],
-        x28: reg = ["x28", "w28"] % restricted_for_arm64ec,
+        x28: reg = ["x28", "w28"] % restricted_for_arm64ec % reserved_x28,
         x30: reg = ["x30", "w30", "lr", "wlr"],
         v0: vreg, vreg_low16 = ["v0", "b0", "h0", "s0", "d0", "q0", "z0"],
         v1: vreg, vreg_low16 = ["v1", "b1", "h1", "s1", "d1", "q1", "z1"],
