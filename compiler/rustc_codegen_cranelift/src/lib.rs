@@ -10,25 +10,47 @@
 #![warn(unused_lifetimes)]
 // tidy-alphabetical-end
 
+// When statically linked (`cranelift` feature), these crates are ordinary Cargo
+// path dependencies and are resolved through the extern prelude, so the explicit
+// `extern crate` declarations the hot-plugged dylib build relies on are both
+// unnecessary and rejected. The default dylib build keeps them.
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_abi;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_ast;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_attr_ir;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_codegen_ssa;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_const_eval;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_data_structures;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_errors;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_hir;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_index;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_log;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_middle;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_session;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_span;
-#[cfg(feature = "jit")]
+#[cfg(all(feature = "jit", not(feature = "cranelift")))]
 extern crate rustc_structures;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_symbol_mangling;
+#[cfg(not(feature = "cranelift"))]
 extern crate rustc_target;
 
-// This prevents duplicating functions and statics that are already part of the host rustc process.
+// This prevents duplicating functions and statics that are already part of the
+// host rustc process. Only relevant when hot-plugged as a dylib; a statically
+// linked backend shares the one rustc_driver already linked into the host.
+#[cfg(not(feature = "cranelift"))]
 #[allow(unused_extern_crates)]
 extern crate rustc_driver;
 
@@ -165,6 +187,7 @@ impl CodegenBackend for CraneliftCodegenBackend {
 
         // FIXME return the actually used target features. this is necessary for #[cfg(target_feature)]
         let target_features = match sess.target.arch {
+            #[allow(rustc::symbol_intern_string_literal)]
             Arch::X86_64 if sess.target.os != Os::None => {
                 // x86_64 mandates SSE2 support and rustc requires the x87 feature to be enabled
                 vec![sym::fxsr, sym::sse, sym::sse2, Symbol::intern("x87")]
@@ -173,6 +196,7 @@ impl CodegenBackend for CraneliftCodegenBackend {
                 Os::None => vec![],
                 // On macOS the aes, sha2 and sha3 features are enabled by default and ring
                 // fails to compile on macOS when they are not present.
+                #[allow(rustc::symbol_intern_string_literal)]
                 Os::MacOs => {
                     vec![sym::neon, Symbol::intern("fp-armv8"), sym::aes, sym::sha2, sym::sha3]
                 }
@@ -402,8 +426,12 @@ fn build_isa(sess: &Session, jit: bool) -> Arc<dyn TargetIsa + 'static> {
     }
 }
 
-/// This is the entrypoint for a hot plugged rustc_codegen_cranelift
-#[unsafe(no_mangle)]
+/// This is the entrypoint for a hot plugged rustc_codegen_cranelift.
+///
+/// When statically linked (`cranelift` feature) rustc_interface calls this
+/// directly by path, so the `#[unsafe(no_mangle)]` symbol export the dylib
+/// dlopen path depends on is omitted to avoid a duplicate unmangled symbol.
+#[cfg_attr(not(feature = "cranelift"), unsafe(no_mangle))]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
     Box::new(CraneliftCodegenBackend { config: None })
 }
