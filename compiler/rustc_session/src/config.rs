@@ -53,7 +53,15 @@ mod print_request;
 pub mod sigpipe;
 
 /// A recommended stack size for worker threads spawned within a session.
+// On most hosts compilation runs on a freshly spawned worker thread whose stack size we control
+// directly, so the 17 MiB default is plenty. Wasm hosts run compilation synchronously on the main
+// thread where the runtime-provided stack is fixed and smaller, so 17 MiB risks overflow.
+// `RUST_MIN_STACK` continues to override this default on every platform.
+#[cfg(not(target_family = "wasm"))]
 pub const DEFAULT_STACK_SIZE: usize = 17 * 1024 * 1024;
+/// A recommended stack size for worker threads spawned within a session.
+#[cfg(target_family = "wasm")]
+pub const DEFAULT_STACK_SIZE: usize = 32 * 1024 * 1024;
 
 /// Special CPU name requesting the CPU of the current host.
 pub const NATIVE_CPU: &str = "native";
