@@ -1826,6 +1826,9 @@ supported_targets! {
     ("x86_64-unknown-linux-gnuasan", x86_64_unknown_linux_gnuasan),
     ("x86_64-unknown-linux-gnumsan", x86_64_unknown_linux_gnumsan),
     ("x86_64-unknown-linux-gnutsan", x86_64_unknown_linux_gnutsan),
+
+    ("aarch64-unknown-cosmo", aarch64_unknown_cosmo),
+    ("x86_64-unknown-cosmo", x86_64_unknown_cosmo),
 }
 
 /// Cow-Vec-Str: Cow<'static, [Cow<'static, str>]>
@@ -1969,6 +1972,7 @@ crate::target_spec_enum! {
         Aix = "aix",
         AmdHsa = "amdhsa",
         Android = "android",
+        Cosmo = "cosmo",
         Cuda = "cuda",
         Cygwin = "cygwin",
         Dragonfly = "dragonfly",
