@@ -187,6 +187,7 @@ impl CodegenBackend for CraneliftCodegenBackend {
 
         // FIXME return the actually used target features. this is necessary for #[cfg(target_feature)]
         let target_features = match sess.target.arch {
+            #[allow(rustc::symbol_intern_string_literal)]
             Arch::X86_64 if sess.target.os != Os::None => {
                 // x86_64 mandates SSE2 support and rustc requires the x87 feature to be enabled
                 vec![sym::fxsr, sym::sse, sym::sse2, Symbol::intern("x87")]
@@ -195,6 +196,7 @@ impl CodegenBackend for CraneliftCodegenBackend {
                 Os::None => vec![],
                 // On macOS the aes, sha2 and sha3 features are enabled by default and ring
                 // fails to compile on macOS when they are not present.
+                #[allow(rustc::symbol_intern_string_literal)]
                 Os::MacOs => {
                     vec![sym::neon, Symbol::intern("fp-armv8"), sym::aes, sym::sha2, sym::sha3]
                 }
