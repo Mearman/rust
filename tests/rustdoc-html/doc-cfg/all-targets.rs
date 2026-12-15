@@ -76,19 +76,20 @@ pub fn bar() {}
 //@ has all_targets/fn.baz.html \
 //  '//*[@id="main-content"]/*[@class="item-info"]/*[@class="stab portability"]' \
 //  'Available on target_os=fake_os and target_os=unknown and AIX and AMD HSA \
-//  and Android and bare-metal and CUDA and Cygwin and DragonFly BSD and \
-//  Emscripten and ESP-IDF and FreeBSD and Fuchsia and GNU/Hurd and Haiku \
-//  and HelenOS and Hermit and Horizon and illumos and iOS and L4Re and Linux \
-//  and LynxOS-178 and macOS and Managarm and Motor OS and NetBSD and NuttX \
-//  and OpenBSD and Play Station 1 and Play Station Portable and Play Station Vita \
-//  and QNX Neutrino and QuRT and Redox OS and RTEMS OS and Solaris and \
-//  SOLID ASP3 and TEEOS and Trusty and tvOS and UEFI and VEXos and visionOS \
-//  and VxWorks and WASI and watchOS and Windows and Xous and zero knowledge \
-//  Virtual Machine only.'
+//  and Android and bare-metal and Cosmopolitan and CUDA and Cygwin and \
+//  DragonFly BSD and Emscripten and ESP-IDF and FreeBSD and Fuchsia and \
+//  GNU/Hurd and Haiku and HelenOS and Hermit and Horizon and illumos and iOS \
+//  and L4Re and Linux and LynxOS-178 and macOS and Managarm and Motor OS and \
+//  NetBSD and NuttX and OpenBSD and Play Station 1 and Play Station Portable \
+//  and Play Station Vita and QNX Neutrino and QuRT and Redox OS and RTEMS OS \
+//  and Solaris and SOLID ASP3 and TEEOS and Trusty and tvOS and UEFI and \
+//  VEXos and visionOS and VxWorks and WASI and watchOS and Windows and Xous \
+//  and zero knowledge Virtual Machine only.'
 #[doc(cfg(all(
     target_os = "aix",
     target_os = "amdhsa",
     target_os = "android",
+    target_os = "cosmo",
     target_os = "cuda",
     target_os = "cygwin",
     target_os = "dragonfly",

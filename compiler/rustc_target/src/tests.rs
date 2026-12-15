@@ -40,3 +40,50 @@ fn custom_arch_propagates_from_json() {
         assert_eq!(serialized["arch"], "customarch");
     });
 }
+
+#[test]
+fn cosmo_targets_spec_properties() {
+    use crate::spec::{Os, RelocModel, TargetTuple};
+
+    let x86 = Target::expect_builtin(&TargetTuple::from_tuple("x86_64-unknown-cosmo"));
+    assert_eq!(x86.os, Os::Cosmo);
+    assert!(!x86.has_thread_local);
+    assert_eq!(x86.relocation_model, RelocModel::Static);
+    assert!(x86.disable_redzone);
+    assert_eq!(x86.exe_suffix, ".com");
+
+    let arm = Target::expect_builtin(&TargetTuple::from_tuple("aarch64-unknown-cosmo"));
+    assert_eq!(arm.os, Os::Cosmo);
+    assert!(!arm.has_thread_local);
+    assert_eq!(arm.relocation_model, RelocModel::Static);
+    assert_eq!(arm.exe_suffix, ".com");
+    assert!(arm.features.contains("+reserve-x18"));
+    assert!(arm.features.contains("+reserve-x28"));
+}
+
+#[test]
+fn cosmo_aarch64_reserves_x18_and_x28() {
+    use rustc_data_structures::fx::FxIndexSet;
+
+    use crate::asm::{AArch64InlineAsmReg, InlineAsmArch};
+    use crate::spec::TargetTuple;
+
+    let arm = Target::expect_builtin(&TargetTuple::from_tuple("aarch64-unknown-cosmo"));
+    let empty_features = FxIndexSet::default();
+
+    assert!(
+        AArch64InlineAsmReg::x18
+            .validate(InlineAsmArch::AArch64, arm.relocation_model, &empty_features, &arm, false)
+            .is_err()
+    );
+    assert!(
+        AArch64InlineAsmReg::x28
+            .validate(InlineAsmArch::AArch64, arm.relocation_model, &empty_features, &arm, false)
+            .is_err()
+    );
+    assert!(
+        AArch64InlineAsmReg::x0
+            .validate(InlineAsmArch::AArch64, arm.relocation_model, &empty_features, &arm, false)
+            .is_ok()
+    );
+}

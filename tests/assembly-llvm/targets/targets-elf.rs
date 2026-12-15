@@ -28,6 +28,9 @@
 //@ revisions: aarch64_nintendo_switch_freestanding
 //@ [aarch64_nintendo_switch_freestanding] compile-flags: --target aarch64-nintendo-switch-freestanding
 //@ [aarch64_nintendo_switch_freestanding] needs-llvm-components: aarch64
+//@ revisions: aarch64_unknown_cosmo
+//@ [aarch64_unknown_cosmo] compile-flags: --target aarch64-unknown-cosmo
+//@ [aarch64_unknown_cosmo] needs-llvm-components: aarch64
 //@ revisions: aarch64_unknown_freebsd
 //@ [aarch64_unknown_freebsd] compile-flags: --target aarch64-unknown-freebsd
 //@ [aarch64_unknown_freebsd] needs-llvm-components: aarch64
@@ -673,6 +676,9 @@
 //@ revisions: x86_64_unikraft_linux_musl
 //@ [x86_64_unikraft_linux_musl] compile-flags: --target x86_64-unikraft-linux-musl
 //@ [x86_64_unikraft_linux_musl] needs-llvm-components: x86
+//@ revisions: x86_64_unknown_cosmo
+//@ [x86_64_unknown_cosmo] compile-flags: --target x86_64-unknown-cosmo
+//@ [x86_64_unknown_cosmo] needs-llvm-components: x86
 //@ revisions: x86_64_unknown_dragonfly
 //@ [x86_64_unknown_dragonfly] compile-flags: --target x86_64-unknown-dragonfly
 //@ [x86_64_unknown_dragonfly] needs-llvm-components: x86
