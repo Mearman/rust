@@ -37,6 +37,17 @@ pub mod os {
     pub const EXE_EXTENSION: &str = "";
 }
 
+#[cfg(target_os = "cosmo")]
+pub mod os {
+    pub const FAMILY: &str = "unix";
+    pub const OS: &str = "cosmo";
+    pub const DLL_PREFIX: &str = "lib";
+    pub const DLL_SUFFIX: &str = ".so";
+    pub const DLL_EXTENSION: &str = "so";
+    pub const EXE_SUFFIX: &str = ".com";
+    pub const EXE_EXTENSION: &str = "com";
+}
+
 #[cfg(target_os = "cygwin")]
 pub mod os {
     pub const FAMILY: &str = "unix";
